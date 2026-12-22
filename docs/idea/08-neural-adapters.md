@@ -38,7 +38,7 @@ recorded, not gated).
 | `score` | Score in 0..10, JSON / PNG outputs |
 | `blender` | Tool task: a step program (`blenderProgram`, [12](12-blender-bridge.md)) on a `mesh` GLB, optional `skeleton`. Output 0 is a GLB with a mesh node `lod0` (triangles, finite, LOD0 alone ≤ `maxTriangles`), output 1 the JSON report |
 
-`mesh` also takes `images` (more views for multi-image models) and `pose` (`'a-pose'` / `'t-pose'`); `rig` takes `height` (m) and `clips` (adapter-specific action names). Adapters that do not know a field ignore it; every field is in the cache key.
+`mesh` also takes `images` (more views for multi-image models) and `pose` (`'a-pose'` / `'t-pose'`); `rig` takes `height` (m) and `clips` (adapter-specific action names). Every field enters the cache key. Adapters may reject unsupported fields. [Rodin](../guides/model-tier.md#rodin) accepts one PNG, a seed and an optional triangle cap. It rejects extra views, prompts, poses and custom params before upload.
 
 ## Adapters
 
@@ -94,6 +94,7 @@ id the service answers replaces it. Both wait in `$TS23D_HOME/<service>/pending/
 
 | Answer to the request | Marker |
 |---|---|
+| Rodin HTTP 201 with a recognised submission refusal (for example, `API_INSUFFICIENT_FUNDS`) and no task identifiers | Cleared so the user can correct the problem and retry. A lost reply or an ambiguous error keeps the marker. |
 | A clear refusal (400, 401, 402, 403, 404, 422, 429, …), or never sent | Cleared: nothing was made |
 | A redirect, 408, 409, 5xx, a lost reply, a reply without a usable id | Stays: the job may exist and be billed. For Meshy the newest tasks are listed. A task that echoes all that names the request is adopted. One made from an upload echoes too little, so you decide: write the task's id into the file, or delete the directory to pay for a new one. With no newer task listed, a new one is created 10 minutes after the lost request (our estimate: Meshy does not say how soon a task is listed). For Kubeez and Rodin you always decide |
 

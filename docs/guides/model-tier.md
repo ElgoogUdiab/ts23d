@@ -47,14 +47,15 @@ calls are slow or paid.
 
 ## 2. Mesh and rig
 Bind `mesh` (and `rig`), then the same command, up to 5 rounds per run, one GPU or Blender job at a time. Declare `keep: 'local'`: raw meshes are
-60–100 MB and git-ignored; their sha256 is committed. Paid adapters print the estimated credits and need `--yes-spend` above 50.
+60–100 MB and git-ignored; their sha256 is committed. The CLI requires `--yes-spend` if estimated credits exceed 50 or a paid adapter cannot estimate the cost.
 A hosted rigger refuses meshes over 380 000 triangles and anything not humanoid (HTTP 422, not charged), and places hip and ankle by its own template:
 list built against sourced segment lengths (Drillis and Contini, ANSUR II) in the recipe README instead of gating them.
 
 ### Rodin
 
 For your own single-view mesh request, bind only `mesh` in `t3d.config.ts` after inspecting the cached concept.
-This enables uploads for **every missing mesh** in the selected run. Use only images you may share with Hyper3D.
+This enables uploads for compatible single-PNG mesh requests missing from the cache in this run.
+The PNG and API credential go to `https://api.hyper3d.com/api/v2/`. Only use images you may share with Hyper3D.
 The shipped recipes have their own model pins and settings. Leave those intact.
 
 ```ts
@@ -78,13 +79,17 @@ export const config = defineConfig({
 - Use one `image` (PNG), a seed from 0 to 65535 and optionally `maxTriangles` (at least 500) with `keep: 'local'`.
   For `modelChain`, start with `surface: { seed: 42 }`. Omit the mesh pin or use `rodin-Gen-2.5-Low`.
   Extra views, pose, prompts and provider-specific params are unsupported. The [API](https://docs.hyper3d.ai/en/api-specification/rodin-gen2-5)
-  receives a triangle target when capped. Validation can still reject an oversize GLB after a charge.
+  receives the requested target up to the tier limit of 1,000,000 triangles. Validation applies your original cap to the GLB.
+  If several GLBs are listed, the adapter prefers a usable `_pbr.glb` file.
+  The adapter downloads only from HTTPS subdomains of `hyper3d.com` on port 443, without redirects or an API key.
+  A different storage host or an oversize GLB can prevent import after a charge.
 - Run `bun run t3d neural run <recipe> --yes-spend` only after approving the upload and possible charges.
   The CLI requires this flag even for the trial because the price is unknown. Library callers approve directly with `confirmUpload`.
   Remove the binding when finished. Builds use the cache offline.
 
-A timeout does not cancel generation. Keep `$TS23D_HOME/rodin/pending/` private. It stores the task UUID,
-status token and a key fingerprint until the result is saved. Run again with the same key to resume.
+A timeout does not cancel generation. Keep `$TS23D_HOME/rodin/pending/` private. It stores the task and job IDs,
+status token and a key fingerprint until the result is saved. To resume, keep the original key, PNG, seed, triangle cap and other settings.
+Changing the image or settings can start another paid task.
 If the initial response was lost, verify the job with Hyper3D before clearing its pending entry.
 Deleting it allows another upload and charge.
 

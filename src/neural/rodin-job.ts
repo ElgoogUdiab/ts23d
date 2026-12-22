@@ -12,6 +12,7 @@ import {
   wireBytes,
   wireJson,
 } from './wire.ts';
+import { unsent } from './wire-errors.ts';
 
 const BASE = 'https://api.hyper3d.com/api/v2/';
 const encode = (s: string) => new TextEncoder().encode(s);
@@ -38,9 +39,7 @@ export function upload(png: Uint8Array, r: NeuralRequests['mesh']): RawBody {
     geometry_file_format: 'glb',
     material: 'PBR',
     seed,
-    ...(cap === undefined
-      ? { quality: 'medium' }
-      : { quality_override: Math.min(1000000, Math.max(500, Math.floor(cap * 0.9))) }),
+    ...(cap === undefined ? { quality: 'medium' } : { quality_override: Math.min(1_000_000, cap) }),
   };
   const b = `t3d${sha256Hex(png).slice(0, 24)}`;
   const part = (name: string) => `--${b}\r\nContent-Disposition: form-data; name="${name}"`;
@@ -59,23 +58,55 @@ export function upload(png: Uint8Array, r: NeuralRequests['mesh']): RawBody {
   return { raw, type: `multipart/form-data; boundary=${b}` };
 }
 
+// A successful HTTP exchange can still be a refusal. Keep the claim on unknown errors.
+const REFUSALS = [
+  'API_NO_ACTIVE_SUBSCRIPTION',
+  'API_SUBSCRIPTION_PLAN_TOO_LOW',
+  'API_PARALLELISM_LIMIT_REACHED',
+  'API_INSUFFICIENT_FUNDS',
+  'API_OBJECT_NOT_FOUND_ON_IMAGE',
+  'INVALID_REQUEST',
+  'IMAGE_LABEL_LENGTH_TOO_LONG',
+  'IMAGE_CONTENT_VIOLATION',
+  'PERMISSION_DENIED',
+];
+
 export async function submit(api: WireOptions, body: RawBody, token: string): Promise<string> {
   // No deadline on create: wire reports even a 429 immediately instead of repeating the POST.
   const r = (await wireJson(api, `${BASE}rodin`, 'Rodin upload', body)) as {
+    error?: unknown;
     uuid?: unknown;
-    jobs?: { subscription_key?: unknown };
+    jobs?: { subscription_key?: unknown; uuids?: unknown };
   } | null;
+  if (r?.error !== undefined) {
+    if (
+      typeof r.error === 'string' &&
+      REFUSALS.includes(r.error) &&
+      r.uuid == null &&
+      r.jobs == null
+    )
+      unsent(
+        `Rodin refused the upload (${r.error})`,
+        'check the input, API access and available credits before retrying',
+      );
+    return failed('Rodin returned an ambiguous submission error', 'check the task before retrying');
+  }
   const uuid = plainId(r?.uuid);
   const sub = r?.jobs?.subscription_key;
+  const ids = r?.jobs?.uuids;
   if (
     !uuid ||
+    !Array.isArray(ids) ||
+    !ids.length ||
+    ids.some((id) => !plainId(id) || contains(id, token)) ||
+    new Set(ids).size !== ids.length ||
     typeof sub !== 'string' ||
     !sub.trim() ||
     contains(sub, token) ||
     uuid.includes(token)
   )
     return failed('Rodin returned no usable identifiers', 'check the task before retrying');
-  return encodeURIComponent(JSON.stringify([uuid, sub, binding(token, uuid)]));
+  return encodeURIComponent(JSON.stringify([uuid, sub, binding(token, uuid), ids]));
 }
 
 function resume(id: string, token: string) {
@@ -91,11 +122,42 @@ function resume(id: string, token: string) {
     return bad();
   }
   if (!Array.isArray(data)) return bad();
-  const [uuid, sub, hash] = data as unknown[];
-  if (typeof uuid !== 'string' || typeof sub !== 'string' || hash !== binding(token, uuid))
+  const [uuid, sub, hash, ids] = data as unknown[];
+  if (
+    typeof uuid !== 'string' ||
+    typeof sub !== 'string' ||
+    hash !== binding(token, uuid) ||
+    !Array.isArray(ids) ||
+    !ids.length ||
+    new Set(ids).size !== ids.length
+  )
     return bad();
   keepSecret(sub);
-  return { uuid, sub };
+  return { uuid, sub, ids };
+}
+
+/** Only hand the checked, canonical address to fetch. Leave the signature query intact. */
+function glbUrl(list: unknown, token: string, sub: string): string | undefined {
+  if (!Array.isArray(list)) return;
+  let fallback: string | undefined;
+  for (const file of list as { name?: unknown; url?: unknown }[]) {
+    if (typeof file?.name !== 'string' || !/\.glb$/i.test(file.name)) continue;
+    const raw = file.url;
+    if (typeof raw !== 'string' || !URL.canParse(raw)) continue;
+    const u = new URL(raw);
+    if (
+      u.protocol !== 'https:' ||
+      u.username ||
+      u.password ||
+      u.port ||
+      !/^(?:[a-z0-9-]+\.)+hyper3d\.com$/.test(u.hostname)
+    )
+      continue;
+    if (contains(u.href, token) || contains(u.href, sub)) continue;
+    if (/_pbr\.glb$/i.test(file.name)) return u.href;
+    fallback ??= u.href;
+  }
+  return fallback;
 }
 
 export async function collect(
@@ -105,7 +167,7 @@ export async function collect(
   id: string,
   release: () => void,
 ): Promise<Uint8Array> {
-  const { uuid, sub } = resume(id, token);
+  const { uuid, sub, ids } = resume(id, token);
   const api = { ...wire, headers };
   const again = 'run again with the original key to resume the pending task';
   for (let wait = 5000; ; wait = Math.min(30000, wait + 5000)) {
@@ -113,11 +175,22 @@ export async function collect(
     await (wire.pause ?? pause)(wait);
     const status = (await wireJson(api, `${BASE}status`, 'Rodin status', {
       subscription_key: sub,
-    })) as { jobs?: { status?: unknown }[] } | null;
+    })) as { jobs?: { uuid?: unknown; status?: unknown }[] } | null;
     const jobs = status?.jobs;
-    if (!Array.isArray(jobs) || !jobs.length || jobs.some((j) => typeof j?.status !== 'string'))
+    if (
+      !Array.isArray(jobs) ||
+      jobs.length !== ids.length ||
+      jobs.some((j) => typeof j?.status !== 'string' || !j.status.trim())
+    )
       return failed('Rodin returned no usable job status', again);
+    // A partial list can contain only Done jobs while another stage is unaccounted for.
+    const seen = new Set(jobs.map((j) => j.uuid));
+    if (ids.some((id) => !seen.has(id)))
+      return failed('Rodin status did not cover every submitted job', again);
     if (jobs.some((j) => j.status === 'Failed')) {
+      // Stop on the first failure. Keep the receipt if a status snapshot is still in transition.
+      if (!jobs.every((j) => j.status === 'Done' || j.status === 'Failed'))
+        return failed('Rodin generation failed with unfinished stages', again);
       release();
       failed('Rodin generation failed', 'check the image before starting a new task');
     }
@@ -126,15 +199,8 @@ export async function collect(
   const r = (await wireJson(api, `${BASE}download`, 'Rodin files', { task_uuid: uuid })) as {
     list?: { name?: unknown; url?: unknown }[];
   } | null;
-  const file = Array.isArray(r?.list)
-    ? r.list.find((f) => typeof f?.name === 'string' && /\.glb$/i.test(f.name))
-    : undefined;
-  const url = file?.url;
-  if (typeof url !== 'string' || !URL.canParse(url) || contains(url, token) || contains(url, sub))
-    return failed('Rodin returned no safe GLB link', again);
-  const u = new URL(url);
-  if (u.protocol !== 'https:' || u.username || u.password)
-    return failed('Rodin GLB link must use HTTPS without credentials', again);
+  const url = glbUrl(r?.list, token, sub);
+  if (!url) return failed('Rodin returned no usable HTTPS GLB on a hyper3d.com subdomain', again);
   // Fetch exactly that URL, without the API headers or redirects.
   const { bytes } = await wireBytes(
     { ...wire, theirs: true, maxBytes: 256 * 1024 * 1024 },

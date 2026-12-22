@@ -17,10 +17,17 @@ const glb = writeMeshGlb([{ name: 'box', mesh: cube() }]);
 const request = { seed: 42, image: { sha256, mime: 'image/png' }, maxTriangles: 10000 };
 const job = { task: 'mesh', request, inputs: new Map([[sha256, png]]) } as const;
 const api = 'https://api.hyper3d.com/api/v2/';
-const url = 'https://files.invalid/obj.glb?sig=private';
+const url = 'https://file.hyper3d.com/obj.glb?sig=private%2Ftest';
 const personal = 'test-rodin-personal';
-const created = { uuid: 'example-uuid', jobs: { subscription_key: 'status-token' } };
-const done = { jobs: [{ status: 'Done' }] };
+const subscription = { subscription_key: 'status-token' };
+const created = { uuid: 'example-uuid', jobs: { ...subscription, uuids: ['a', 'b'] } };
+const states = (a: string, b: string) => ({
+  jobs: [
+    { uuid: 'a', status: a },
+    { uuid: 'b', status: b },
+  ],
+});
+const done = states('Done', 'Done');
 const result = {
   list: [
     { name: 'render.png', url: 'https://files.invalid/render.png' },
@@ -41,6 +48,7 @@ function fake(...replies: unknown[]) {
     fetch: async (url: string, init: WireInit) => {
       calls.push({ url, init });
       const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
       if (reply instanceof Response) return reply;
       if (reply === glb)
         return new Response(new Uint8Array(glb), {
@@ -95,8 +103,90 @@ test('ambiguous submission blocks a second purchase even after changing credenti
   expect(f.calls).toHaveLength(1);
 });
 
+test('a 201 refusal frees the claim for an explicit retry, an unknown outcome keeps it', async () => {
+  const denied = Response.json(
+    { error: 'API_INSUFFICIENT_FUNDS', message: personal },
+    { status: 201 },
+  );
+  const f = fake(denied, created, done, result, glb);
+  await expect(f.run()).rejects.toThrow(/API_INSUFFICIENT_FUNDS/);
+  expect(f.pending.map.size).toBe(0);
+  expect(f.calls).toHaveLength(1);
+  await f.run(personal);
+  expect(f.calls[1]?.init.headers['authorization']).toBe(`Bearer ${personal}`);
+  for (const reply of [
+    { error: 'API_UNKNOWN' },
+    { ...created, error: 'INVALID_REQUEST' },
+    new TypeError('connection lost'),
+  ]) {
+    const attempt = fake(reply);
+    await expect(attempt.run()).rejects.toThrow(/unknown/);
+    await expect(attempt.run()).rejects.toThrow(/unknown/);
+    expect(attempt.calls).toHaveLength(1);
+  }
+});
+
+test('each validation cap keeps its own pending job even at the tier ceiling', async () => {
+  for (const [a, b] of [
+    [500, 550],
+    [1000000, 1000001],
+  ] as const) {
+    const lost = new Response(null, { status: 403 });
+    const other = { ...created, uuid: 'another-uuid' };
+    const finish = [done, result, glb];
+    const f = fake(created, done, result, lost, other, ...finish, ...finish);
+    const run = (maxTriangles: number) =>
+      runJob(rodinAdapter(f.options), { ...job, request: { ...request, maxTriangles } });
+    await expect(run(a)).rejects.toThrow();
+    const held = [...f.pending.map];
+    expect(held).toHaveLength(1);
+    await run(b);
+    expect([...f.pending.map]).toEqual(held);
+    await run(a);
+    expect(f.calls.filter((c) => c.url === `${api}rodin`)).toHaveLength(2);
+    expect(f.pending.map.size).toBe(0);
+  }
+});
+
+test('an incomplete status or a mixed failure cannot settle or replace the task', async () => {
+  for (const snapshot of [
+    states('Done', '  '),
+    states('Failed', 'Generating'),
+    { jobs: done.jobs.slice(0, 1) },
+    { jobs: [done.jobs[0], done.jobs[0]] },
+  ]) {
+    const f = fake(created, snapshot, states('Failed', 'Failed'));
+    await expect(f.run()).rejects.toThrow();
+    expect(f.calls).toHaveLength(2);
+    expect(f.pending.map.size).toBe(1);
+    await expect(f.run()).rejects.toThrow(/generation failed/);
+    expect(f.pending.map.size).toBe(0);
+    expect(f.calls.filter((c) => c.url === `${api}rodin`)).toHaveLength(1);
+  }
+});
+
+test('skip unusable entries, prefer PBR, preserve the signed query and refuse redirects', async () => {
+  const list = [
+    { name: 'first.glb' },
+    { name: 'bad.glb', url: 'https://files.invalid/x' },
+    { name: 'model.glb', url: 'https://file.hyper3d.com/geometry.glb' },
+    { name: 'model_pbr.GLB', url },
+  ];
+  const f = fake(
+    created,
+    done,
+    { list },
+    new Response(null, { status: 307, headers: { location: 'https://other.hyper3d.com/x' } }),
+  );
+  await expect(f.run()).rejects.toThrow(/307/);
+  expect(f.calls[3]?.url).toBe(url);
+  expect(f.calls[3]?.init.redirect).toBe('manual');
+  expect(f.calls).toHaveLength(4);
+  expect(f.pending.map.size).toBe(1);
+});
+
 test('failed job stops even when a sibling is done', async () => {
-  const f = fake(created, { jobs: [{ status: 'Done' }, { status: 'Failed' }] });
+  const f = fake(created, states('Done', 'Failed'));
   await expect(f.run()).rejects.toThrow(/failed/);
   expect(f.calls).toHaveLength(2);
   expect(f.pending.map.size).toBe(0);
@@ -104,8 +194,14 @@ test('failed job stops even when a sibling is done', async () => {
 
 test('reject insecure GLB links and links containing credentials', async () => {
   for (const bad of [
-    'http://files.invalid/x',
-    'https://user:p@files.invalid/x',
+    'https://127.0.0.1/model.glb',
+    'https://nothyper3d.com/x',
+    'https://file.hyper3d.com.invalid/x',
+    'https://file.hyper3d.com:8080/x',
+    'https://user:p@file.hyper3d.com/x',
+    'http://file.hyper3d.com/x',
+    url + personal.replace('rodin', 'ro\ndin'),
+    `${url}status\t-token`,
     url + personal,
     `${url}status-token`,
   ]) {
@@ -119,7 +215,7 @@ test('a redirect cannot forward a PNG, and an echoed key cannot become a pending
   for (const reply of [
     new Response(null, { status: 307, headers: { location: url } }),
     { ...created, uuid: personal },
-    { ...created, jobs: { subscription_key: personal } },
+    { ...created, jobs: { ...created.jobs, subscription_key: personal } },
   ]) {
     const f = fake(reply);
     await expect(f.run(personal)).rejects.toThrow(/unknown/);
@@ -155,7 +251,7 @@ for (const key of [undefined, '  ', `  ${personal}  `]) {
     const f = fake(
       created,
       new Response(null, { status: 429, headers: { 'retry-after': '12' } }),
-      { jobs: [{ status: 'Done' }, { status: 'Running' }] },
+      states('Done', 'Generating'),
       done,
       result,
       glb,
@@ -181,10 +277,11 @@ for (const key of [undefined, '  ', `  ${personal}  `]) {
     expect(data.get('tier')).toBe('Gen-2.5-Low');
     expect(data.get('geometry_file_format')).toBe('glb');
     expect(data.get('seed')).toBe('42');
+    expect(data.get('quality_override')).toBe('10000');
     expect(new Uint8Array(await (data.get('images') as Blob).arrayBuffer())).toEqual(
       new Uint8Array(png),
     );
-    expect(f.calls[1]?.init.body).toBe(JSON.stringify(created.jobs));
+    expect(f.calls[1]?.init.body).toBe(JSON.stringify(subscription));
     expect(f.calls[4]?.init.body).toBe(JSON.stringify({ task_uuid: created.uuid }));
     expect(f.calls[5]?.init.headers['authorization']).toBeUndefined();
     expect(entry.record.outputs[0]?.sha256).toBe(sha256Hex(glb));

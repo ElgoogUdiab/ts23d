@@ -1,16 +1,21 @@
 // One concept PNG to a GLB. A paid adapter without an estimate makes the CLI require
 // --yes-spend even for evaluation. Neither listing nor a cache hit opens a connection.
 import { isTs23dError, type NeuralRequests } from '../core/index.ts';
-import { type NeuralAdapter, type NeuralModelInfo, pickModel, taskResult } from './adapter.ts';
+import {
+  jobKey,
+  type NeuralAdapter,
+  type NeuralModelInfo,
+  pickModel,
+  taskResult,
+} from './adapter.ts';
 import { sentHeaders } from './credential-url.ts';
 import { reportWait } from './http-adapter.ts';
 import { createOnce, dropEntry, pendingFile } from './pending-create.ts';
 import { filePending, type PendingStore } from './pending-store.ts';
 import { readPng } from './png-read.ts';
 import { collect, submit, upload } from './rodin-job.ts';
-import { sha256Hex } from './sha256.ts';
 import { deadlineIn, failed, type WireFetch } from './wire.ts';
-import { causeOf, fault, refused } from './wire-errors.ts';
+import { causeOf, didNothing, fault, refused } from './wire-errors.ts';
 
 const TRIAL = 'vibecoding';
 const model: NeuralModelInfo = {
@@ -58,9 +63,8 @@ export function rodinAdapter(o: RodinOptions): NeuralAdapter {
           'Rodin needs one PNG, without extra views, pose, prompt or params',
           'supply one image, seed and optional maxTriangles',
         );
-      readPng(png, 'Rodin input');
-      const body = upload(png, r);
-      const key = sha256Hex(body.raw);
+      // Match the cache's identity, including the exact validation cap even if the tier clamps it.
+      const key = jobKey('mesh', r, model);
       const store = o.pending ?? filePending(process.env, 'rodin');
       const where = pendingFile(store, key);
       const token = o.apiKey?.trim() || TRIAL;
@@ -92,6 +96,13 @@ export function rodinAdapter(o: RodinOptions): NeuralAdapter {
           recover: async () => unknown(),
           refused,
           post: async () => {
+            let body: ReturnType<typeof upload>;
+            try {
+              readPng(png, 'Rodin input');
+              body = upload(png, r);
+            } catch (e) {
+              throw didNothing(e);
+            }
             try {
               return await submit(api, body, token);
             } catch (e) {

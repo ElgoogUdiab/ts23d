@@ -576,6 +576,10 @@ again. A defect is not fixed until its check exists and fails on a reproduction.
 | D821 | A replaced tool with the same version passed the check | only the version was compared | `examples/neural-server/test_program.py` | shipped |
 | D833 | A build deleted a stranger's `.name.123-0.tmp` in the output folder | drafts of a killed run were known by a pattern other tools use too | `src/cli/write-file.test.ts` | shipped |
 | D834 | A header such as `x-title: image` made a model impossible to pick | every short header value counted as a credential | `src/neural/secrets.test.ts` | shipped |
+| D835 | Different Rodin triangle caps could settle each other's pending jobs | the upload lost the exact cap | `src/neural/rodin-adapter.test.ts` | shipped |
+| D836 | A Rodin refusal blocked a later authorised retry | an HTTP 201 error looked like a lost submission | `src/neural/rodin-adapter.test.ts` | shipped |
+| D837 | A bad status could stall polling or allow another submission | blank states, incomplete job lists and mixed failures were not distinguished | `src/neural/rodin-adapter.test.ts` | shipped |
+| D838 | A valid Rodin PBR GLB could be missed or an unintended host contacted | only the first matching name and raw URL were checked | `src/neural/rodin-adapter.test.ts` | shipped |
 
 Related: [errors.md](errors.md) (every `T3D_*` code), [16-art-as-text](../idea/16-art-as-text.md)
 (measurable art definitions), `docs/idea/06-qa.md` (gate table).
