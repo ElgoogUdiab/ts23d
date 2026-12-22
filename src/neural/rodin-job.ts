@@ -1,0 +1,147 @@
+// Rodin v2: one create, a subscription for status and a task UUID for the file list.
+// The private pending entry binds those identifiers to the original key without storing it.
+import type { NeuralRequests } from '../core/index.ts';
+import { keepSecret, plainId } from './secrets.ts';
+import { sha256Hex } from './sha256.ts';
+import {
+  type Deadline,
+  failed,
+  pause,
+  type RawBody,
+  type WireOptions,
+  wireBytes,
+  wireJson,
+} from './wire.ts';
+
+const BASE = 'https://api.hyper3d.com/api/v2/';
+const encode = (s: string) => new TextEncoder().encode(s);
+const binding = (token: string, uuid: string) => sha256Hex(encode(`${uuid}:${token}`));
+
+// Signed URLs and status tokens may recur on a retry. Check for the credentials of this job.
+function contains(value: string, secret: string): boolean {
+  const lower = value.toLowerCase();
+  return [secret, encodeURIComponent(secret)].some((s) => lower.includes(s.toLowerCase()));
+}
+
+export function upload(png: Uint8Array, r: NeuralRequests['mesh']): RawBody {
+  const { seed, maxTriangles: cap } = r;
+  if (!Number.isInteger(seed) || seed < 0 || seed > 65535)
+    failed('Rodin seed out of range', 'use an integer from 0 to 65535');
+  if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 500))
+    failed(
+      'Rodin triangle cap too low or invalid',
+      'set maxTriangles to an integer of at least 500',
+    );
+  const fields = {
+    tier: 'Gen-2.5-Low',
+    mesh_mode: 'Raw',
+    geometry_file_format: 'glb',
+    material: 'PBR',
+    seed,
+    ...(cap === undefined
+      ? { quality: 'medium' }
+      : { quality_override: Math.min(1000000, Math.max(500, Math.floor(cap * 0.9))) }),
+  };
+  const b = `t3d${sha256Hex(png).slice(0, 24)}`;
+  const part = (name: string) => `--${b}\r\nContent-Disposition: form-data; name="${name}"`;
+  const head = encode(
+    Object.entries(fields)
+      .map(([k, v]) => `${part(k)}\r\n\r\n${v}\r\n`)
+      .join('') +
+      part('images') +
+      '; filename="concept.png"\r\nContent-Type: image/png\r\n\r\n',
+  );
+  const tail = encode(`\r\n--${b}--\r\n`);
+  const raw = new Uint8Array(head.length + png.length + tail.length);
+  raw.set(head);
+  raw.set(png, head.length);
+  raw.set(tail, head.length + png.length);
+  return { raw, type: `multipart/form-data; boundary=${b}` };
+}
+
+export async function submit(api: WireOptions, body: RawBody, token: string): Promise<string> {
+  // No deadline on create: wire reports even a 429 immediately instead of repeating the POST.
+  const r = (await wireJson(api, `${BASE}rodin`, 'Rodin upload', body)) as {
+    uuid?: unknown;
+    jobs?: { subscription_key?: unknown };
+  } | null;
+  const uuid = plainId(r?.uuid);
+  const sub = r?.jobs?.subscription_key;
+  if (
+    !uuid ||
+    typeof sub !== 'string' ||
+    !sub.trim() ||
+    contains(sub, token) ||
+    uuid.includes(token)
+  )
+    return failed('Rodin returned no usable identifiers', 'check the task before retrying');
+  return encodeURIComponent(JSON.stringify([uuid, sub, binding(token, uuid)]));
+}
+
+function resume(id: string, token: string) {
+  const bad = (): never =>
+    failed(
+      'Rodin pending entry is invalid or belongs to another key',
+      'use the original key and pending entry to resume',
+    );
+  let data: unknown;
+  try {
+    data = JSON.parse(decodeURIComponent(id));
+  } catch {
+    return bad();
+  }
+  if (!Array.isArray(data)) return bad();
+  const [uuid, sub, hash] = data as unknown[];
+  if (typeof uuid !== 'string' || typeof sub !== 'string' || hash !== binding(token, uuid))
+    return bad();
+  keepSecret(sub);
+  return { uuid, sub };
+}
+
+export async function collect(
+  wire: WireOptions & { deadline: Deadline },
+  headers: Readonly<Record<string, string>>,
+  token: string,
+  id: string,
+  release: () => void,
+): Promise<Uint8Array> {
+  const { uuid, sub } = resume(id, token);
+  const api = { ...wire, headers };
+  const again = 'run again with the original key to resume the pending task';
+  for (let wait = 5000; ; wait = Math.min(30000, wait + 5000)) {
+    if (wire.deadline.left() <= wait) failed('Rodin status timed out', again);
+    await (wire.pause ?? pause)(wait);
+    const status = (await wireJson(api, `${BASE}status`, 'Rodin status', {
+      subscription_key: sub,
+    })) as { jobs?: { status?: unknown }[] } | null;
+    const jobs = status?.jobs;
+    if (!Array.isArray(jobs) || !jobs.length || jobs.some((j) => typeof j?.status !== 'string'))
+      return failed('Rodin returned no usable job status', again);
+    if (jobs.some((j) => j.status === 'Failed')) {
+      release();
+      failed('Rodin generation failed', 'check the image before starting a new task');
+    }
+    if (jobs.every((j) => j.status === 'Done')) break;
+  }
+  const r = (await wireJson(api, `${BASE}download`, 'Rodin files', { task_uuid: uuid })) as {
+    list?: { name?: unknown; url?: unknown }[];
+  } | null;
+  const file = Array.isArray(r?.list)
+    ? r.list.find((f) => typeof f?.name === 'string' && /\.glb$/i.test(f.name))
+    : undefined;
+  const url = file?.url;
+  if (typeof url !== 'string' || !URL.canParse(url) || contains(url, token) || contains(url, sub))
+    return failed('Rodin returned no safe GLB link', again);
+  const u = new URL(url);
+  if (u.protocol !== 'https:' || u.username || u.password)
+    return failed('Rodin GLB link must use HTTPS without credentials', again);
+  // Fetch exactly that URL, without the API headers or redirects.
+  const { bytes } = await wireBytes(
+    { ...wire, theirs: true, maxBytes: 256 * 1024 * 1024 },
+    url,
+    'Rodin GLB',
+    undefined,
+    ['model/gltf-binary', 'application/octet-stream'],
+  );
+  return bytes;
+}

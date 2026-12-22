@@ -1,8 +1,8 @@
-import { afterAll, describe, expect, it } from 'bun:test';
+import { afterAll, describe, expect, it, mock } from 'bun:test';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { compile } from '../core/index.ts';
-import { mockAdapter, parseRecord } from '../neural/index.ts';
+import { mockAdapter, parseRecord, rodinAdapter } from '../neural/index.ts';
 import { resolveConfig } from './config.ts';
 import { loadAssets } from './load.ts';
 import { neuralLs, neuralMain, neuralRun, ROUNDS } from './neural-cmd.ts';
@@ -214,6 +214,18 @@ export const scan = defineAsset({
   },
 });
 `;
+
+  it('a mesh without a binding or without --yes-spend never reaches Rodin', async () => {
+    const path = join(dir, 'unpaid', 'unpaid.ts');
+    await Bun.write(path, meshRecipe(false));
+    const fetch = mock(async () => new Response(null, { status: 403 }));
+    const mesh = rodinAdapter({ confirmUpload: true, fetch });
+    expect((await neuralRun(path, resolveConfig({}), false)).filled).toHaveLength(0);
+    await expect(neuralRun(path, resolveConfig({ neural: { mesh } }), false)).rejects.toThrow(
+      /cannot be priced.*rodin/,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it('D55: a cluttered mesh input is T3D_NEURAL_INPUT before any GPU time; a clean one goes', async () => {
     const f = join(dir, 'scan', 'scan.ts');

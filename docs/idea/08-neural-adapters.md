@@ -15,6 +15,7 @@ recorded, not gated).
 | `openaiImageAdapter` / `openaiImage(url, model)` | Any OpenAI-compatible `/v1/images/generations` for `image`; pass `paid: true` for a billed endpoint so `bun run t3d neural run` asks for `--yes-spend` |
 | `kubeezAdapter({ apiKey, keyRouter?, model?, baseUrl?, resolution? })` | kubeez.com (partner, disclosed below) for `image`, text-to-image or image-to-image; for users without a GPU |
 | `meshyAdapter({ apiKey })` | Hosted Meshy for `mesh`, `texture`, `rig` and its clips; paid, priced before every run. A task's id waits in `$TS23D_HOME/meshy/pending/` until its result is kept, so a rerun within the 3 days Meshy keeps the files fetches the paid result instead of buying it again ([facts](../research/meshy.md)) |
+| `rodinAdapter({ confirmUpload, apiKey? })` | One PNG to a PBR GLB on Hyper3D. [Setup and limits](../guides/model-tier.md#rodin). The CLI requires `--yes-spend` because there is no price estimate |
 | `mockAdapter` | Deterministic fake for every task: tests, demos, CI |
 | `neuralCache`, `provideNeural`, `providedNeural` | The per-recipe committed cache (`recipe-cache.ts`) |
 | `bun run t3d neural run` / `bun run t3d neural ls` | Fill the cache; list configured models (`src/cli/neural-cmd.ts`) |
@@ -87,14 +88,14 @@ Keys go in `headers`; the library never reads the environment. The headers are c
 
 ## Paid jobs: one `TS23D_HOME` per machine
 
-A paid job (Meshy, Kubeez) is bought once: its marker is written before the request is sent, and the
+A paid job (Meshy, Kubeez, Rodin) is bought once: its marker is written before the request is sent, and the
 id the service answers replaces it. Both wait in `$TS23D_HOME/<service>/pending/<request hash>/`
 (default `~/.ts23d`), a directory whose one file holds the id, until the result is kept.
 
 | Answer to the request | Marker |
 |---|---|
 | A clear refusal (400, 401, 402, 403, 404, 422, 429, …), or never sent | Cleared: nothing was made |
-| A redirect, 408, 409, 5xx, a lost reply, a reply without a usable id | Stays: the job may exist and be billed. For Meshy the newest tasks are listed. A task that echoes all that names the request is adopted. One made from an upload echoes too little, so you decide: write the task's id into the file, or delete the directory to pay for a new one. With no newer task listed, a new one is created 10 minutes after the lost request (our estimate: Meshy does not say how soon a task is listed). For Kubeez you always decide |
+| A redirect, 408, 409, 5xx, a lost reply, a reply without a usable id | Stays: the job may exist and be billed. For Meshy the newest tasks are listed. A task that echoes all that names the request is adopted. One made from an upload echoes too little, so you decide: write the task's id into the file, or delete the directory to pay for a new one. With no newer task listed, a new one is created 10 minutes after the lost request (our estimate: Meshy does not say how soon a task is listed). For Kubeez and Rodin you always decide |
 
 Runs that fill the same `neural/` folder take turns through a lock in that folder, whatever their
 home. A note beside it names the home that holds a job whose result is not saved yet: a run with

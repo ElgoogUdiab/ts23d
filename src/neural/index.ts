@@ -244,6 +244,7 @@ export {
   type RefineRequest,
   refine,
 } from './refine.ts';
+export { type RodinOptions, rodinAdapter } from './rodin-adapter.ts';
 export { sha256Hex } from './sha256.ts';
 export {
   basisuAdapter,

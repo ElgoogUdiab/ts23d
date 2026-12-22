@@ -5,6 +5,7 @@ All notable changes to `@developerz.ai/ts23d`. Format: [Keep a Changelog](https:
 ## [Unreleased]
 
 ### Added
+- `rodinAdapter` can turn one concept PNG into a cached GLB through Hyper3D. Uploads require approval and the CLI requires `--yes-spend` even for the limited public trial.
 - `t3d new <name>` writes a dossier and a recipe that passes QA as it is; `t3d explain <code>` prints the cause and fix of any `T3D_*` code, QA codes included.
 - Gallery: every asset has its own page (facts, sources, build command, share image) that works without JavaScript, and the gallery has search. The first page loads 225 KB instead of 1.5 MB.
 
