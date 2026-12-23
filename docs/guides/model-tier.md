@@ -80,7 +80,9 @@ export const config = defineConfig({
   For `modelChain`, start with `surface: { seed: 42 }`. Omit the mesh pin or use `rodin-Gen-2.5-Low`.
   Extra views, pose, prompts and provider-specific params are unsupported. The [API](https://docs.hyper3d.ai/en/api-specification/rodin-gen2-5)
   receives the requested target up to the tier limit of 1,000,000 triangles. Validation applies your original cap to the GLB.
-  If several GLBs are listed, the adapter prefers a usable `_pbr.glb` file.
+  The adapter tries `_pbr.glb` links first. On HTTP 401, 403, 404 or 410 it tries the next distinct safe GLB
+  from the same task. After a PBR link fails, a regular GLB must have an embedded base colour texture.
+  If none works, rerun the same request to get the file list again without starting a new generation.
   The adapter downloads only from HTTPS subdomains of `hyper3d.com` on port 443, without redirects or an API key.
   A different storage host or an oversize GLB can prevent import after a charge.
 - Run `bun run t3d neural run <recipe> --yes-spend` only after approving the upload and possible charges.

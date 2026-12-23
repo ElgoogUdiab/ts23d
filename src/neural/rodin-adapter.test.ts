@@ -28,12 +28,12 @@ const states = (a: string, b: string) => ({
   ],
 });
 const done = states('Done', 'Done');
-const result = {
-  list: [
-    { name: 'render.png', url: 'https://files.invalid/render.png' },
-    { name: 'model.glb', url },
-  ],
-};
+const result = { list: [{ name: 'model.glb', url }] };
+
+const formOf = (form?: WireInit) =>
+  new Response(new Uint8Array(form?.body as Uint8Array), {
+    headers: form?.headers ?? {},
+  }).formData();
 
 function fake(...replies: unknown[]) {
   const pending = memoryPending();
@@ -117,6 +117,8 @@ test('a 201 refusal frees the claim for an explicit retry, an unknown outcome ke
   for (const reply of [
     { error: 'API_UNKNOWN' },
     { ...created, error: 'INVALID_REQUEST' },
+    { uuid: created.uuid, error: 'INVALID_REQUEST' },
+    { jobs: created.jobs, error: 'INVALID_REQUEST' },
     new TypeError('connection lost'),
   ]) {
     const attempt = fake(reply);
@@ -143,7 +145,11 @@ test('each validation cap keeps its own pending job even at the tier ceiling', a
     await run(b);
     expect([...f.pending.map]).toEqual(held);
     await run(a);
-    expect(f.calls.filter((c) => c.url === `${api}rodin`)).toHaveLength(2);
+    const posts = f.calls.filter((c) => c.url === `${api}rodin`);
+    const forms = await Promise.all(posts.map((c) => formOf(c.init)));
+    expect(forms.map((form) => form.get('quality_override'))).toEqual(
+      a === 500 ? ['500', '550'] : ['1000000', '1000000'],
+    );
     expect(f.pending.map.size).toBe(0);
   }
 });
@@ -167,6 +173,7 @@ test('an incomplete status or a mixed failure cannot settle or replace the task'
 
 test('skip unusable entries, prefer PBR, preserve the signed query and refuse redirects', async () => {
   const list = [
+    { name: 'render.png', url },
     { name: 'first.glb' },
     { name: 'bad.glb', url: 'https://files.invalid/x' },
     { name: 'model.glb', url: 'https://file.hyper3d.com/geometry.glb' },
@@ -270,10 +277,7 @@ for (const key of [undefined, '  ', `  ${personal}  `]) {
       expect(init.headers['authorization']).toBe(`Bearer ${key?.trim() || 'vibecoding'}`);
       expect(init.redirect).toBe('manual');
     }
-    const form = f.calls[0]?.init;
-    const data = await new Response(new Uint8Array(form?.body as Uint8Array), {
-      headers: form?.headers ?? {},
-    }).formData();
+    const data = await formOf(f.calls[0]?.init);
     expect(data.get('tier')).toBe('Gen-2.5-Low');
     expect(data.get('geometry_file_format')).toBe('glb');
     expect(data.get('seed')).toBe('42');

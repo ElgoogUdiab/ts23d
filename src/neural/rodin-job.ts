@@ -1,11 +1,14 @@
 // Rodin v2: one create, a subscription for status and a task UUID for the file list.
 // The private pending entry binds those identifiers to the original key without storing it.
 import type { NeuralRequests } from '../core/index.ts';
+import { readGlb } from './glb-read.ts';
+import { scenePrimitives } from './glb-scene.ts';
 import { keepSecret, plainId } from './secrets.ts';
 import { sha256Hex } from './sha256.ts';
 import {
   type Deadline,
   failed,
+  httpStatus,
   pause,
   type RawBody,
   type WireOptions,
@@ -137,9 +140,10 @@ function resume(id: string, token: string) {
 }
 
 /** Only hand the checked, canonical address to fetch. Leave the signature query intact. */
-function glbUrl(list: unknown, token: string, sub: string): string | undefined {
-  if (!Array.isArray(list)) return;
-  let fallback: string | undefined;
+function glbUrls(list: unknown, token: string, sub: string) {
+  const pbr = new Set<string>();
+  const regular = new Set<string>();
+  if (!Array.isArray(list)) return { pbr, regular };
   for (const file of list as { name?: unknown; url?: unknown }[]) {
     if (typeof file?.name !== 'string' || !/\.glb$/i.test(file.name)) continue;
     const raw = file.url;
@@ -153,11 +157,12 @@ function glbUrl(list: unknown, token: string, sub: string): string | undefined {
       !/^(?:[a-z0-9-]+\.)+hyper3d\.com$/.test(u.hostname)
     )
       continue;
+    u.hash = ''; // fragments never reach the server
     if (contains(u.href, token) || contains(u.href, sub)) continue;
-    if (/_pbr\.glb$/i.test(file.name)) return u.href;
-    fallback ??= u.href;
+    if (/_pbr\.glb$/i.test(file.name)) pbr.add(u.href);
+    else regular.add(u.href);
   }
-  return fallback;
+  return { pbr, regular };
 }
 
 export async function collect(
@@ -199,15 +204,38 @@ export async function collect(
   const r = (await wireJson(api, `${BASE}download`, 'Rodin files', { task_uuid: uuid })) as {
     list?: { name?: unknown; url?: unknown }[];
   } | null;
-  const url = glbUrl(r?.list, token, sub);
-  if (!url) return failed('Rodin returned no usable HTTPS GLB on a hyper3d.com subdomain', again);
-  // Fetch exactly that URL, without the API headers or redirects.
-  const { bytes } = await wireBytes(
-    { ...wire, theirs: true, maxBytes: 256 * 1024 * 1024 },
-    url,
-    'Rodin GLB',
-    undefined,
-    ['model/gltf-binary', 'application/octet-stream'],
-  );
-  return bytes;
+  const { pbr, regular } = glbUrls(r?.list, token, sub);
+  const urls = new Set([...pbr, ...regular]);
+  if (!urls.size)
+    return failed('Rodin returned no usable HTTPS GLB on a hyper3d.com subdomain', again);
+
+  // Try a different signed file of this task only on a file refusal. Same deadline, no API headers.
+  const statusFix = { 401: again, 403: again, 404: again, 410: again };
+  let last: unknown;
+  let geometryOnly = false;
+  for (const url of urls) {
+    let bytes: Uint8Array;
+    try {
+      ({ bytes } = await wireBytes(
+        { ...wire, theirs: true, maxBytes: 256 * 1024 * 1024, statusFix },
+        url,
+        'Rodin GLB',
+        undefined,
+        ['model/gltf-binary', 'application/octet-stream'],
+      ));
+    } catch (e) {
+      const status = httpStatus(e);
+      if (status === undefined || !Object.hasOwn(statusFix, status)) throw e;
+      last = e;
+      continue;
+    }
+    // A generic GLB may be an earlier geometry export. Do not settle a refused PBR job with it.
+    if (pbr.size && !pbr.has(url) && !scenePrimitives(readGlb(bytes)).some((p) => p.image)) {
+      geometryOnly = true;
+      continue;
+    }
+    return bytes;
+  }
+  if (!geometryOnly && last) throw last;
+  return failed('Rodin returned no textured alternative', again);
 }
